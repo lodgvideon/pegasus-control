@@ -1,0 +1,23 @@
+# pegasus-control — single-node LTaaS control plane.
+#
+# Quickstart:
+#   PEGASUS_CONTROL_TOKEN=my-secret docker compose up --build
+#
+# The bearer token defaults to "dev-secret-token" if the env var is unset.
+services:
+  pegasus-ctl:
+    build: .
+    ports:
+      - "8080:8080"
+    command:
+      - "-addr=:8080"
+      - "-db=/data/pegasus-control.db"
+      - "-token=${PEGASUS_CONTROL_TOKEN:-dev-secret-token}"
+      - "-pegasus-bin=pegasus"
+    volumes:
+      # Persist the SQLite database across container restarts.
+      - pegasus-data:/data
+    restart: unless-stopped
+
+volumes:
+  pegasus-data:

@@ -1,0 +1,45 @@
+# Example pegasus load-test scenario for pegasus-control.
+#
+# This is the body you place in a scenario's `source.inline` field when calling
+# POST /api/v1/scenarios. pegasus-control stores it verbatim and hands it to the
+# pegasus CLI at run time, so the exact schema below is owned by pegasus — adjust
+# it to match your installed pegasus version, or point it at any real pegasus
+# YAML you already have.
+
+name: billing-api-smoke
+description: Smoke test for the billing API checkout + invoice endpoints.
+
+target:
+  base_url: https://billing.internal.example.com
+
+load:
+  # Ramp to 50 virtual users over 30s, hold for 2m, then ramp down.
+  stages:
+    - duration: 30s
+      target: 50
+    - duration: 2m
+      target: 50
+    - duration: 30s
+      target: 0
+
+scenarios:
+  - name: create-invoice
+    weight: 70
+    flow:
+      - post: /v1/invoices
+        json:
+          customer_id: "{{ randomUUID }}"
+          amount_cents: 4200
+        expect:
+          status: 201
+  - name: get-invoice
+    weight: 30
+    flow:
+      - get: /v1/invoices/{{ randomInt 1 1000 }}
+        expect:
+          status: [200, 404]
+
+# Thresholds make pegasus exit non-zero (-> run marked "failed") when violated.
+thresholds:
+  http_req_failed: "rate<0.01"   # < 1% errors
+  http_req_duration: "p(95)<500" # 95th percentile under 500ms

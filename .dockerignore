@@ -1,0 +1,7 @@
+.git
+bin
+*.db
+*.db-wal
+*.db-shm
+README.md
+examples
