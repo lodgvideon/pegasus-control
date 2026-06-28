@@ -35,12 +35,13 @@ CREATE TABLE IF NOT EXISTS scenarios (
 );
 
 CREATE TABLE IF NOT EXISTS runs (
-	id           INTEGER PRIMARY KEY AUTOINCREMENT,
-	scenario_id  INTEGER NOT NULL REFERENCES scenarios(id),
-	status       TEXT    NOT NULL,
-	started_at   TEXT    NOT NULL,
-	finished_at  TEXT,
-	summary_json TEXT
+	id            INTEGER PRIMARY KEY AUTOINCREMENT,
+	scenario_id   INTEGER NOT NULL REFERENCES scenarios(id),
+	status        TEXT    NOT NULL,
+	started_at    TEXT    NOT NULL,
+	finished_at   TEXT,
+	summary_json  TEXT,
+	artifact_path TEXT    NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_runs_scenario ON runs(scenario_id);
@@ -59,6 +60,7 @@ type Store struct {
 	stmtGetRun       *sql.Stmt
 	stmtStartRun     *sql.Stmt
 	stmtFinishRun    *sql.Stmt
+	stmtSetArtifact  *sql.Stmt
 }
 
 // New opens (creating if necessary) the SQLite database at path, applies
@@ -93,12 +95,55 @@ func New(ctx context.Context, path string) (*Store, error) {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 
+	// Bring databases created before the artifact feature up to date. The CREATE
+	// TABLE above already carries artifact_path for fresh files; this ALTER is the
+	// matching path for an existing runs table, which CREATE ... IF NOT EXISTS
+	// silently leaves alone.
+	if err := ensureColumn(ctx, db, "runs", "artifact_path", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate runs.artifact_path: %w", err)
+	}
+
 	s := &Store{db: db}
 	if err := s.prepare(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return s, nil
+}
+
+// ensureColumn adds column to table if it is not already present, making the
+// migration idempotent across restarts. table/column/decl are compile-time
+// constants here (never user input), so interpolating them into the DDL is safe.
+func ensureColumn(ctx context.Context, db *sql.DB, table, column, decl string) error {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return fmt.Errorf("table_info(%s): %w", table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			ctype     string
+			notnull   int
+			dflt      sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return fmt.Errorf("scan table_info: %w", err)
+		}
+		if name == column {
+			return nil // already present — nothing to do
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate table_info: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, decl)); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", table, column, err)
+	}
+	return nil
 }
 
 func (s *Store) prepare(ctx context.Context) error {
@@ -110,9 +155,10 @@ func (s *Store) prepare(ctx context.Context) error {
 		{&s.stmtGetScenario, `SELECT id, name, source, created_at FROM scenarios WHERE id = ?`},
 		{&s.stmtListScenario, `SELECT id, name, source, created_at FROM scenarios ORDER BY id`},
 		{&s.stmtInsRun, `INSERT INTO runs(scenario_id, status, started_at) VALUES(?, ?, ?)`},
-		{&s.stmtGetRun, `SELECT id, scenario_id, status, started_at, finished_at, summary_json FROM runs WHERE id = ?`},
+		{&s.stmtGetRun, `SELECT id, scenario_id, status, started_at, finished_at, summary_json, artifact_path FROM runs WHERE id = ?`},
 		{&s.stmtStartRun, `UPDATE runs SET status = ?, started_at = ? WHERE id = ?`},
 		{&s.stmtFinishRun, `UPDATE runs SET status = ?, finished_at = ?, summary_json = ? WHERE id = ?`},
+		{&s.stmtSetArtifact, `UPDATE runs SET artifact_path = ? WHERE id = ?`},
 	}
 	for _, st := range stmts {
 		stmt, err := s.db.PrepareContext(ctx, st.query)
@@ -128,7 +174,7 @@ func (s *Store) prepare(ctx context.Context) error {
 func (s *Store) Close() error {
 	for _, stmt := range []*sql.Stmt{
 		s.stmtInsScenario, s.stmtGetScenario, s.stmtListScenario,
-		s.stmtInsRun, s.stmtGetRun, s.stmtStartRun, s.stmtFinishRun,
+		s.stmtInsRun, s.stmtGetRun, s.stmtStartRun, s.stmtFinishRun, s.stmtSetArtifact,
 	} {
 		if stmt != nil {
 			_ = stmt.Close()
@@ -264,8 +310,9 @@ func (s *Store) GetRun(ctx context.Context, id int64) (schema.Run, error) {
 		started  string
 		finished sql.NullString
 		summary  sql.NullString
+		artifact string
 	)
-	err := s.stmtGetRun.QueryRowContext(ctx, id).Scan(&run.ID, &run.ScenarioID, &status, &started, &finished, &summary)
+	err := s.stmtGetRun.QueryRowContext(ctx, id).Scan(&run.ID, &run.ScenarioID, &status, &started, &finished, &summary, &artifact)
 	if errors.Is(err, sql.ErrNoRows) {
 		return schema.Run{}, ErrNotFound
 	}
@@ -290,5 +337,17 @@ func (s *Store) GetRun(ctx context.Context, id int64) (schema.Run, error) {
 		}
 		run.Summary = &r
 	}
+	run.ArtifactPath = artifact
 	return run, nil
+}
+
+// SetRunArtifact records the storage locator for a run's result artifact. It is
+// a separate write from FinishRun because the artifact is persisted only after
+// the terminal status is recorded, and a failure to write it must not roll back
+// the run's outcome.
+func (s *Store) SetRunArtifact(ctx context.Context, id int64, path string) error {
+	if _, err := s.stmtSetArtifact.ExecContext(ctx, path, id); err != nil {
+		return fmt.Errorf("set run artifact: %w", err)
+	}
+	return nil
 }

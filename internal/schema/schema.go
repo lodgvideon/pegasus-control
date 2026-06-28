@@ -63,6 +63,10 @@ type Run struct {
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 	// Summary is the parsed pegasus result, present once the run has finished.
 	Summary *Result `json:"summary,omitempty"`
+	// ArtifactPath is the storage locator for the run's result artifact (the full
+	// pegasus summary JSON), empty until the artifact has been persisted. Clients
+	// fetch the bytes via GET /api/v1/runs/{id}/artifact rather than this path.
+	ArtifactPath string `json:"artifact_path,omitempty"`
 }
 
 // Result is the parsed summary of a finished load test. It carries a few common
